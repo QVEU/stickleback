@@ -43,17 +43,22 @@ import argparse
 import collections
 import gzip
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 from collections import Counter
+from contextlib import ExitStack, contextmanager
 from multiprocessing import Pool
 
 # Reads are handed to the workers in blocks of this many records.
 BLOCK_RECORDS = 20_000
 
-STATUSES = ("placed", "unplaced", "discordant", "noQuery")
+STATUSES = ("placed", "unplaced", "discordant", "ambiguous", "noQuery")
+AMBIGUOUS = object()
+DNA_BASES = re.compile(r"[ACGTN]*")
+PHRED_CHARS = re.compile(r"[!-~]*")
 
 class InputError(Exception):
     '''A malformed or inconsistent input: reported to the user, not as a traceback.'''
@@ -66,19 +71,51 @@ def revcomp(s):
 ##### Input #####
 def readFasta(path):
     with open(path) as fasta:
-        return "".join(l.strip() for l in fasta if not l.startswith(">")).upper()
+        sequences = []
+        records = 0
+        for line in fasta:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                records += 1
+                if records > 1:
+                    raise InputError("ERROR: template FASTA must contain exactly one record")
+                if not line[1:].strip():
+                    raise InputError("ERROR: template FASTA has an empty header")
+            elif records == 0:
+                raise InputError("ERROR: template sequence precedes its FASTA header")
+            else:
+                sequences.append(line)
+    seq = "".join(sequences).upper()
+    if records != 1 or not seq or set(seq) - set("ACGTN"):
+        raise InputError("ERROR: template must be one nonempty A/C/G/T/N FASTA record")
+    return seq
 
+@contextmanager
 def openFastq(path, threads=2):
     '''Open plain or gzipped FASTQ as a text stream. Uses pigz for decompression if available
     (much faster than Python's gzip, which otherwise becomes the bottleneck).'''
     if not path.endswith(".gz"):
-        return open(path)
+        with open(path) as handle:
+            yield handle
+        return
     pigz = shutil.which("pigz")
     if pigz:
         proc = subprocess.Popen([pigz, "-dc", "-p", str(threads), path], stdout=subprocess.PIPE,
                                 text=True, bufsize=1 << 20)
-        return proc.stdout
-    return gzip.open(path, "rt")
+        try:
+            yield proc.stdout
+            if proc.wait() != 0:
+                raise InputError("ERROR: pigz failed to decompress {}".format(path))
+        finally:
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait()
+    else:
+        with gzip.open(path, "rt") as handle:
+            yield handle
 
 def fastqBlocks(handle, path, nRecords=None):
     '''Yields (headers, seqs) lists of up to nRecords records each. The blocks are the unit of
@@ -86,19 +123,32 @@ def fastqBlocks(handle, path, nRecords=None):
     busy, since it can go on filling the pipe while the block is mapped.'''
     nRecords = nRecords or BLOCK_RECORDS
     readline = handle.readline
+    dnaMatch, qualityMatch = DNA_BASES.fullmatch, PHRED_CHARS.fullmatch
     headers, seqs = [], []
+    record = 0
     while True:
         header = readline()
         if not header:
             break
-        seq = readline()
-        readline()
-        if not readline():
-            if not header.strip() and not seq.strip():
-                break                           # stray blank line(s) at the end of the file
-            raise InputError("ERROR: truncated FASTQ record at the end of {}".format(path))
+        record += 1
+        seq, separator, quality = readline(), readline(), readline()
+        if not seq or not separator or not quality:
+            raise InputError("ERROR: truncated FASTQ record in {} at record {}".format(path, record))
+        if header[0] != "@" or len(header) < 3 or header[1].isspace():
+            raise InputError("ERROR: invalid FASTQ header in {} at record {}".format(path, record))
+        # Most separators are just '+'. Parse repeated identifiers only when present.
+        if separator not in ("+\n", "+\r\n"):
+            if not separator.startswith("+"):
+                raise InputError("ERROR: missing FASTQ '+' separator in {} at record {}".format(path, record))
+            if separator[1:].strip() and separator[1:].split()[0] != header[1:].split()[0]:
+                raise InputError("ERROR: FASTQ '+' header does not match in {} at record {}".format(path, record))
+        seq, quality = seq.rstrip("\r\n").upper(), quality.rstrip("\r\n")
+        if len(seq) != len(quality):
+            raise InputError("ERROR: FASTQ sequence/quality lengths differ in {} at record {}".format(path, record))
+        if dnaMatch(seq) is None or qualityMatch(quality) is None:
+            raise InputError("ERROR: invalid FASTQ sequence or quality in {} at record {}".format(path, record))
         headers.append(header)
-        seqs.append(seq.rstrip())
+        seqs.append(seq)
         if len(seqs) == nRecords:
             yield headers, seqs
             headers, seqs = [], []
@@ -126,6 +176,8 @@ def buildIndex(templateSeq, k, circular):
             seq = seq + seq[:k - 1]
         for i in range(len(seq) - k + 1):
             kmer = seq[i:i + k]
+            if "N" in kmer:
+                continue
             counts[kmer] += 1
             entries[kmer] = (i, strand)
     index = {kmer: entries[kmer] for kmer, n in counts.items() if n == 1}
@@ -133,6 +185,14 @@ def buildIndex(templateSeq, k, circular):
 
 class Mapper:
     def __init__(self, query, templateSeq, k, circular, maxDist):
+        if not query or set(query) - set("ACGT"):
+            raise InputError("ERROR: query must be a nonempty A/C/G/T sequence")
+        if not templateSeq or set(templateSeq) - set("ACGTN"):
+            raise InputError("ERROR: template must be a nonempty A/C/G/T/N sequence")
+        if not 1 <= k <= len(templateSeq):
+            raise InputError("ERROR: --flank must be between 1 and the template length")
+        if not 0 <= maxDist < len(query):
+            raise InputError("ERROR: --max-dist must be nonnegative and smaller than the query length")
         self.q = query
         self.qrc = revcomp(query)
         self.qL = len(query)
@@ -143,7 +203,10 @@ class Mapper:
         self.index, self.nAmbiguous = buildIndex(templateSeq, k, circular)
         self.seeds = ()
         if maxDist > 0:
-            import edlib  # only needed for fuzzy matching
+            try:
+                import edlib  # only needed for fuzzy matching
+            except ImportError as exc:
+                raise InputError("ERROR: --max-dist requires edlib; install the provided environment") from exc
             self.edlib = edlib
             # Pigeonhole prefilter: maxDist edits can touch at most maxDist of the
             # maxDist+1 non-overlapping seeds below, so a read that matches the query
@@ -155,35 +218,44 @@ class Mapper:
                 self.seeds = tuple(seeds + [revcomp(s) for s in seeds])
 
     def findQuery(self, read):
-        '''Returns (read oriented so the query is forward, start, end, editDistance) or None.'''
+        '''Return a unique best query hit, None, or AMBIGUOUS for tied placements.
+
+        Exact matches take precedence over fuzzy matches. Multiple exact occurrences,
+        or multiple best locations/orientations reported by edlib, are not resolved
+        by picking whichever happens to be encountered first.
+        '''
         qL = self.qL
         p = read.find(self.q)
+        prc = read.find(self.qrc)
+        if (p >= 0 and (read.find(self.q, p + 1) >= 0 or prc >= 0)) or (
+                prc >= 0 and read.find(self.qrc, prc + 1) >= 0):
+            return AMBIGUOUS
         if p >= 0:
             return read, p, p + qL, 0
-        p = read.find(self.qrc)
-        if p >= 0:
+        if prc >= 0:
             read = revcomp(read)
-            p = len(read) - p - qL
+            p = len(read) - prc - qL
             return read, p, p + qL, 0
         maxDist = self.maxDist
         if maxDist == 0:
             return None
         if self.seeds and not any(seed in read for seed in self.seeds):
             return None
-        best = None
+        best = []
+        bestD = maxDist + 1
         for seq in (read, revcomp(read)):
             hit = self.edlib.align(self.q, seq, mode="HW", task="locations", k=maxDist)
             d = hit["editDistance"]
             if d < 0 or d > maxDist:   # no hit; an empty read reports d = len(query) > maxDist
                 continue
-            if best is not None and d >= best[3]:
+            if d > bestD:
                 continue
-            locations = hit["locations"]
-            if not locations or locations[0][0] is None or locations[0][1] is None:
-                continue
-            s, e = locations[0]
-            best = (seq, s, e + 1, d)
-        return best
+            if d < bestD:
+                best, bestD = [], d
+            for s, e in hit["locations"] or []:
+                if s is not None and e is not None:
+                    best.append((seq, s, e + 1, d))
+        return AMBIGUOUS if len(best) > 1 else (best[0] if best else None)
 
     def junction(self, kmer, side):
         '''Template junction (0-based index of the first template base after the insert) and
@@ -202,9 +274,11 @@ class Mapper:
     def mapRead(self, read):
         '''
         Returns (status, site, minD). status is one of "placed", "noQuery", "unplaced",
-        "discordant". site is (insPos_v, orientation) when placed.
+        "discordant", "ambiguous". site is (insPos_v, orientation) when placed.
         '''
         found = self.findQuery(read)
+        if found is AMBIGUOUS:
+            return "ambiguous", None, None
         if found is None:
             return "noQuery", None, None
         seq, s, e, d = found
@@ -223,6 +297,8 @@ def combinePair(m1, m2):
     '''Combines mate calls into one call per pair.'''
     s1, site1, d1 = m1
     s2, site2, d2 = m2
+    if "ambiguous" in (s1, s2):
+        return "ambiguous", None, None
     if "discordant" in (s1, s2) or (site1 and site2 and site1 != site2):
         return "discordant", None, None
     if site1 and site2:
@@ -283,8 +359,14 @@ def mapBlock(block):
 
 def readBlocks(r1Path, r2Path, threads):
     '''Yields blocks of reads (single-end) or of mate-paired reads, in file order.'''
-    blocks1 = fastqBlocks(openFastq(r1Path, threads), r1Path)
-    blocks2 = fastqBlocks(openFastq(r2Path, threads), r2Path) if r2Path else None
+    with ExitStack() as stack:
+        handle1 = stack.enter_context(openFastq(r1Path, threads))
+        handle2 = stack.enter_context(openFastq(r2Path, threads)) if r2Path else None
+        yield from pairedBlocks(fastqBlocks(handle1, r1Path),
+                                fastqBlocks(handle2, r2Path) if handle2 else None)
+
+def pairedBlocks(blocks1, blocks2):
+    '''Combine validated blocks while checking mate counts and names.'''
     first = 0
     for headers1, seqs1 in blocks1:
         if blocks2 is None:
@@ -343,8 +425,10 @@ def parseArgs(argv):
     p.add_argument("--progress", type=int, default=5_000_000, help="report every N reads/pairs")
     return p.parse_args(argv)
 
-def main(argv=None):
+def _main(argv=None):
     args = parseArgs(argv)
+    if args.threads < 1 or args.procs < 0 or args.progress < 0:
+        raise InputError("ERROR: --threads must be positive; --procs and --progress must be nonnegative")
     t0 = time.time()
     print("\n----------------=============-----------------")
     print("--==--==--==--==   ><```º>   ==--==--==--==--=")
@@ -409,6 +493,7 @@ def main(argv=None):
         if pool is not None:
             pool.terminate()
             pool.join()
+        blocks.close()
 
     sitesFile = args.out + "_sites.csv"
     with open(sitesFile, "w") as out:
@@ -431,6 +516,12 @@ def main(argv=None):
         out.write("\n".join(lines) + "\n")
     print("\n" + "\n".join(lines))
     print("\nWrote {} and {}_summary.txt".format(sitesFile, args.out))
+
+def main(argv=None):
+    try:
+        _main(argv)
+    except (InputError, OSError, EOFError) as exc:
+        sys.exit(str(exc))
 
 if __name__ == "__main__":
     main()
